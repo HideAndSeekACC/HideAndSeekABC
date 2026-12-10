@@ -10,7 +10,8 @@ const ui = {
   create: $('create-button'), join: $('join-button'), seekerCount: $('seeker-count'), duration: $('duration-hours'), reveal: $('reveal-window'),
   roomDisplay: $('room-code-display'), copyRoom: $('copy-room-button'), title: $('game-title'), status: $('status-chip'), role: $('role-chip'),
   timer: $('game-timer'), stateLabel: $('game-state-label'), visibility: $('visibility-message'), roster: $('players-list'), count: $('player-count'),
-  hostControls: $('host-controls'), draw: $('draw-boundary-button'), boundaryLabel: $('boundary-label'), start: $('start-button'),
+  hostControls: $('host-controls'), seekerSelectionStatus: $('seeker-selection-status'), draw: $('draw-boundary-button'), boundaryLabel: $('boundary-label'), start: $('start-button'),
+  shrinkSize: $('shrink-size'), shrinkSizeLabel: $('shrink-size-label'), shrinkStart: $('shrink-start-button'), shrinkStatus: $('shrink-status'), shrinkToast: $('shrink-toast'), shrinkToastText: $('shrink-toast-text'), shrinkToastClose: $('shrink-toast-close'),
   runningControls: $('running-controls'), pause: $('pause-button'), resume: $('resume-button'), end: $('end-button'), leave: $('leave-button'),
   mapCaption: $('map-caption'), gpsStatus: $('gps-status'), modal: $('modal-backdrop'), modalText: $('modal-text'),
   countdown: $('boundary-countdown'), modalClose: $('modal-close-button')
@@ -39,6 +40,10 @@ let fetchedAt = 0;
 let notificationPermissionAsked = false;
 let soundContext = null;
 let lastVisiblePulse = false;
+let lastShrinkStartedAt = null;
+let shrinkStateInitialized = false;
+let shrinkAnimationFrame = null;
+let shrinkToastTimer = null;
 
 function showMessage(target, message, isError = false) {
   target.textContent = message || '';
@@ -217,7 +222,7 @@ ui.draw.addEventListener('click', () => {
     const drawer = new L.Draw.Polygon(map, {
       allowIntersection: false,
       showArea: true,
-      shapeOptions: { color: '#c8fa65', weight: 3, fillColor: '#c8fa65', fillOpacity: 0.12 }
+      shapeOptions: { color: '#ff626f', weight: 4, fillColor: '#ff626f', fillOpacity: 0.10 }
     });
     drawer.enable();
     showMessage(ui.gameMessage, 'Tap or click at least 3 corners on the map. Finish by tapping the first point.');
@@ -229,9 +234,25 @@ ui.start.addEventListener('click', async () => {
     if (!currentState?.game?.boundary) throw new Error('Draw the playing-area boundary on the map first.');
     await rpc('hs_start_game', { p_room_code: currentRoom });
     await refreshGameState();
-    showMessage(ui.gameMessage, 'Game started! Roles have been assigned randomly.');
+    showMessage(ui.gameMessage, 'Game started! The selected players are the seekers.');
   } catch (error) { showMessage(ui.gameMessage, friendlyError(error), true); }
 });
+ui.shrinkSize.addEventListener('input', () => { ui.shrinkSizeLabel.textContent = `${ui.shrinkSize.value}%`; });
+ui.shrinkStart.addEventListener('click', async () => {
+  if (!currentState?.me?.is_host || currentState.game.status !== 'running') return;
+  if (!confirm(`Start shrinking the red border to ${ui.shrinkSize.value}% of its current size over 20 minutes? This cannot be undone.`)) return;
+  ui.shrinkStart.disabled = true;
+  try {
+    await rpc('hs_start_boundary_shrink', { p_room_code: currentRoom, p_final_scale: Number(ui.shrinkSize.value) / 100 });
+    await refreshGameState();
+    showMessage(ui.gameMessage, 'Border shrink started. Everyone has been notified.');
+  } catch (error) {
+    showMessage(ui.gameMessage, friendlyError(error), true);
+    ui.shrinkStart.disabled = false;
+  }
+});
+ui.shrinkToastClose.addEventListener('click', () => ui.shrinkToast.classList.add('hidden'));
+
 ui.pause.addEventListener('click', async () => {
   try { await rpc('hs_pause_game', { p_room_code: currentRoom }); await refreshGameState(); }
   catch (error) { showMessage(ui.gameMessage, friendlyError(error), true); }
@@ -260,6 +281,25 @@ ui.copyRoom.addEventListener('click', async () => {
 });
 ui.modalClose.addEventListener('click', () => ui.modal.classList.add('hidden'));
 ui.roster.addEventListener('click', async (event) => {
+  const selectButton = event.target.closest('[data-select-seeker]');
+  if (selectButton) {
+    if (!currentState?.me?.is_host || currentState.game.status !== 'lobby') return;
+    const userId = selectButton.getAttribute('data-select-seeker');
+    const selected = currentState.roster.filter(player => player.selected_for_seeker).map(player => player.user_id);
+    const next = selected.includes(userId) ? selected.filter(id => id !== userId) : [...selected, userId];
+    if (next.length > currentState.game.seeker_count) {
+      showMessage(ui.gameMessage, `You can select only ${currentState.game.seeker_count} seeker(s).`, true);
+      return;
+    }
+    selectButton.disabled = true;
+    try {
+      await rpc('hs_set_seekers', { p_room_code: currentRoom, p_seeker_user_ids: next });
+      await refreshGameState();
+      showMessage(ui.gameMessage, 'Seeker selection updated.');
+    } catch (error) { showMessage(ui.gameMessage, friendlyError(error), true); }
+    return;
+  }
+
   const button = event.target.closest('[data-kick]');
   if (!button) return;
   const userId = button.getAttribute('data-kick');
@@ -291,7 +331,22 @@ function renderState(state) {
   ui.stateLabel.textContent = game.status.toUpperCase();
   ui.hostControls.classList.toggle('hidden', !me.is_host);
   ui.start.classList.toggle('hidden', game.status !== 'lobby');
-  ui.draw.disabled = game.status === 'running' || game.status === 'ended';
+  const selectedSeekerCount = state.roster.filter(player => player.selected_for_seeker).length;
+  const seekerSelectionComplete = selectedSeekerCount === game.seeker_count && state.roster.length > game.seeker_count;
+  ui.start.disabled = game.status === 'lobby' && !seekerSelectionComplete;
+  if (ui.seekerSelectionStatus) {
+    ui.seekerSelectionStatus.textContent = `${selectedSeekerCount} / ${game.seeker_count} SEEKERS SELECTED`;
+    ui.seekerSelectionStatus.classList.toggle('complete', seekerSelectionComplete);
+  }
+  ui.draw.disabled = game.status === 'running' || game.status === 'ended' || !!game.shrink_started_at;
+  ui.shrinkStart.disabled = !me.is_host || game.status !== 'running' || !game.boundary || !!game.shrink_started_at || game.status === 'ended';
+  ui.shrinkSize.disabled = !me.is_host || game.status !== 'running' || !!game.shrink_started_at;
+  ui.shrinkSizeLabel.textContent = `${ui.shrinkSize.value}%`;
+  if (game.shrink_started_at) {
+    const progress = Math.min(1, Math.max(0, Number(game.shrink_progress) || 0));
+    const remaining = Math.ceil((1-progress) * 20 * 60);
+    ui.shrinkStatus.textContent = progress >= 1 ? '✓ Final border size reached.' : `Shrinking: ${Math.round(progress*100)}% · ${formatShort(remaining)} remaining.`;
+  } else { ui.shrinkStatus.textContent = 'Shrink is not active.'; }
   ui.runningControls.classList.toggle('hidden', !me.is_host || !['running','paused'].includes(game.status));
   ui.pause.classList.toggle('hidden', game.status !== 'running');
   ui.resume.classList.toggle('hidden', game.status !== 'paused');
@@ -321,10 +376,16 @@ function renderState(state) {
       ui.visibility.textContent = 'Your map shows the live locations of hiders.';
     }
   }
+  if (game.shrink_started_at) {
+    const shrinkProgress = Math.min(1, Math.max(0, Number(game.shrink_progress) || 0));
+    const shrinkLeft = Math.ceil((1 - shrinkProgress) * 1200);
+    ui.visibility.textContent += ` Border shrinking: ${Math.round(shrinkProgress * 100)}% (${formatShort(shrinkLeft)} left).`;
+  }
 
   renderRoster(state);
   renderMap(state);
   renderHostAlerts(state);
+  handleShrinkNotice(state);
   if (game.status === 'ended') stopLocationUpdatesOnly();
 }
 
@@ -353,10 +414,26 @@ function renderRoster(state) {
       team.textContent = player.role.toUpperCase();
       row.append(team);
     } else {
-      const pending = document.createElement('span');
-      pending.className = 'player-team';
-      pending.textContent = 'PENDING';
-      row.append(pending);
+      if (player.selected_for_seeker) {
+        const selected = document.createElement('span');
+        selected.className = 'player-team seeker';
+        selected.textContent = 'SEEKER';
+        row.classList.add('player-row-selected');
+        row.append(selected);
+      } else {
+        const pending = document.createElement('span');
+        pending.className = 'player-team';
+        pending.textContent = 'HIDER';
+        row.append(pending);
+      }
+      if (state.me.is_host) {
+        const toggle = document.createElement('button');
+        toggle.className = 'copy-button seeker-toggle' + (player.selected_for_seeker ? ' selected' : '');
+        toggle.textContent = player.selected_for_seeker ? 'UNSELECT' : 'MAKE SEEKER';
+        toggle.setAttribute('data-select-seeker', player.user_id);
+        toggle.setAttribute('aria-label', (player.selected_for_seeker ? 'Remove ' : 'Select ') + player.name + (player.selected_for_seeker ? ' as seeker' : ' as seeker'));
+        row.append(toggle);
+      }
     }
     if (state.me.is_host && player.user_id !== state.me.user_id && state.game.status === 'lobby') {
       const kick = document.createElement('button');
@@ -390,14 +467,70 @@ function renderMap(state) {
   if (boundaryJson !== lastBoundaryJson) {
     if (boundaryLayer) map.removeLayer(boundaryLayer);
     if (boundary && boundary.length >= 4) {
-      boundaryLayer = L.polygon(boundary, { color: '#c8fa65', weight: 3, fillColor: '#c8fa65', fillOpacity: 0.09, dashArray: '7 6' }).addTo(map);
+      boundaryLayer = L.polygon(boundary, { color: '#ff626f', weight: 4, fillColor: '#ff626f', fillOpacity: 0.10, dashArray: '7 6' }).addTo(map);
     } else boundaryLayer = null;
     lastBoundaryJson = boundaryJson;
   }
   if (boundaryLayer && !map.hasLayer(boundaryLayer)) boundaryLayer.addTo(map);
+  animateShrinkingBoundary(state);
   if (state.me.is_host && drawnItems && boundaryLayer && drawnItems.getLayers().length === 0) {
     // Keep the host drawing layer separate from the shared boundary display.
   }
+}
+
+function handleShrinkNotice(state) {
+  const game = state.game;
+  const startedAt = game.shrink_started_at || null;
+  if (!shrinkStateInitialized) {
+    shrinkStateInitialized = true;
+    lastShrinkStartedAt = startedAt;
+    return;
+  }
+  if (startedAt && startedAt !== lastShrinkStartedAt) {
+    lastShrinkStartedAt = startedAt;
+    showShrinkToast(`The red play-area border is now shrinking. It will reach ${Math.round(Number(game.shrink_final_scale || 0.4) * 100)}% size in 20 minutes.`);
+    notify('The border is shrinking!', 'The play area will smoothly shrink to its final size over 20 minutes.');
+    playBeep();
+  } else if (!startedAt) {
+    lastShrinkStartedAt = null;
+  }
+}
+
+function showShrinkToast(message) {
+  ui.shrinkToastText.textContent = message;
+  ui.shrinkToast.classList.remove('hidden');
+  clearTimeout(shrinkToastTimer);
+  shrinkToastTimer = setTimeout(() => ui.shrinkToast.classList.add('hidden'), 12000);
+}
+
+function getShrinkProgress(game) {
+  if (!game.shrink_started_at) return 0;
+  const start = new Date(game.shrink_started_at).getTime();
+  const endTime = game.status === 'paused' && game.paused_at ? new Date(game.paused_at).getTime() : Date.now();
+  const duration = Math.max(1, Number(game.shrink_duration_seconds) || 1200) * 1000;
+  return Math.min(1, Math.max(0, (endTime - start) / duration));
+}
+
+function scalePolygon(polygon, scale) {
+  if (!Array.isArray(polygon) || polygon.length < 3) return polygon;
+  const center = polygon.reduce((sum, point) => [sum[0] + Number(point[0]), sum[1] + Number(point[1])], [0,0]).map(value => value / polygon.length);
+  return polygon.map(point => [center[0] + (Number(point[0]) - center[0]) * scale, center[1] + (Number(point[1]) - center[1]) * scale]);
+}
+
+function animateShrinkingBoundary(state) {
+  const game = state.game;
+  if (!boundaryLayer || !game.shrink_started_at || !Array.isArray(game.shrink_start_boundary)) return;
+  if (shrinkAnimationFrame) cancelAnimationFrame(shrinkAnimationFrame);
+  const tick = () => {
+    if (!currentState || !boundaryLayer) return;
+    const progress = getShrinkProgress(game);
+    const finalScale = Number(game.shrink_final_scale) || 0.4;
+    const scale = 1 - (1 - finalScale) * progress;
+    boundaryLayer.setLatLngs(scalePolygon(game.shrink_start_boundary, scale));
+    if (progress < 1 && game.status === 'running') shrinkAnimationFrame = requestAnimationFrame(tick);
+    else shrinkAnimationFrame = null;
+  };
+  tick();
 }
 
 function renderHostAlerts(state) {
@@ -538,7 +671,9 @@ function stopGameSession() {
   clearInterval(pollTimer); clearInterval(locationTimer); clearInterval(countdownTimer);
   stopLocationUpdatesOnly();
   currentRoom = null; currentState = null; currentPosition = null;
-  lastOutside = false; lastBoundaryJson = '';
+  lastOutside = false; lastBoundaryJson = ''; lastShrinkStartedAt = null; shrinkStateInitialized = false;
+  if (shrinkAnimationFrame) cancelAnimationFrame(shrinkAnimationFrame); shrinkAnimationFrame = null;
+  clearTimeout(shrinkToastTimer);
   if (map) { map.remove(); map = null; markerLayer = null; boundaryLayer = null; localMarker = null; drawnItems = null; }
   ui.modal.classList.add('hidden');
   ui.game.classList.add('hidden'); ui.setup.classList.remove('hidden');
