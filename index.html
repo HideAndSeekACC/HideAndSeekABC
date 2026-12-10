@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101114">
+  <meta name="description" content="A real-life multiplayer Hide & Seek game with a live map.">
+  <title>Hide & Seek — Live Game</title>
+  <link rel="preconnect" href="https://unpkg.com">
+  <link rel="preconnect" href="https://tile.openstreetmap.org">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="ambient ambient-one"></div>
+  <div class="ambient ambient-two"></div>
+  <header class="topbar">
+    <a class="brand" href="#" aria-label="Hide and Seek home">
+      <span class="brand-mark">H<span>/</span>S</span>
+      <span class="brand-name">HIDE<span>&</span>SEEK</span>
+    </a>
+    <div class="topbar-right">
+      <span class="live-dot"></span><span class="topbar-caption">REAL-WORLD GAME</span>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section id="setup-screen" class="setup-screen">
+      <div class="hero-copy">
+        <p class="eyebrow">YOUR CITY IS THE PLAYGROUND</p>
+        <h1>Ready.<br><span>Set. Hide.</span></h1>
+        <p class="hero-description">Create a room, invite your friends, set the boundary and let the chase begin.</p>
+        <div class="feature-pills">
+          <span>⌖ LIVE GPS MAP</span><span>◷ 4-HOUR DEFAULT</span><span>⌁ PRIVATE ROOMS</span>
+        </div>
+      </div>
+
+      <section class="panel join-panel" aria-labelledby="join-title">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">PLAYER SETUP</p>
+            <h2 id="join-title">Enter the game</h2>
+          </div>
+          <div class="panel-icon">⌁</div>
+        </div>
+        <label class="field-label" for="player-name">YOUR NAME</label>
+        <input id="player-name" class="text-field" maxlength="20" minlength="2" placeholder="e.g. Milo" autocomplete="nickname">
+
+        <div class="two-fields">
+          <div>
+            <label class="field-label" for="room-code">ROOM CODE</label>
+            <input id="room-code" class="text-field code-input" maxlength="8" placeholder="OPTIONAL" autocomplete="off" autocapitalize="characters">
+          </div>
+          <div>
+            <label class="field-label" for="seeker-count">SEEKERS</label>
+            <select id="seeker-count" class="text-field">
+              <option value="1">1 seeker</option><option value="2">2 seekers</option><option value="3">3 seekers</option><option value="4">4 seekers</option><option value="5">5 seekers</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="two-fields settings-fields">
+          <div>
+            <label class="field-label" for="duration-hours">GAME LENGTH</label>
+            <select id="duration-hours" class="text-field">
+              <option value="60">1 hour</option><option value="120">2 hours</option><option value="180">3 hours</option><option value="240" selected>4 hours</option><option value="300">5 hours</option><option value="360">6 hours</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="reveal-window">SEEKER REVEAL</label>
+            <select id="reveal-window" class="text-field">
+              <option value="15">15 seconds</option><option value="30" selected>30 seconds</option><option value="45">45 seconds</option><option value="60">60 seconds</option>
+            </select>
+          </div>
+        </div>
+
+        <label class="consent-row" for="location-consent">
+          <input id="location-consent" type="checkbox">
+          <span>I agree to share my live location with the players who are allowed to see it during this game. I understand that GPS can be inaccurate.</span>
+        </label>
+        <button id="create-button" class="button button-primary button-full">CREATE A NEW GAME <span>↗</span></button>
+        <button id="join-button" class="button button-secondary button-full">JOIN WITH ROOM CODE <span>→</span></button>
+        <p class="small-note">Your browser will ask for location permission. Location sharing stops when you leave the game.</p>
+        <div id="setup-message" class="message" role="status" aria-live="polite"></div>
+      </section>
+    </section>
+
+    <section id="game-screen" class="game-screen hidden">
+      <div class="game-heading">
+        <div>
+          <p class="eyebrow">LIVE SESSION</p>
+          <h1 id="game-title">Hide & Seek</h1>
+          <div class="room-line">ROOM <strong id="room-code-display">--------</strong><button id="copy-room-button" class="copy-button" type="button">COPY</button></div>
+        </div>
+        <div class="game-status-wrap">
+          <span id="status-chip" class="status-chip">LOBBY</span>
+          <span id="role-chip" class="role-chip">WAITING FOR ROLE</span>
+        </div>
+      </div>
+
+      <div class="game-layout">
+        <aside class="sidebar">
+          <section class="panel timer-panel">
+            <div class="timer-top"><span class="eyebrow">TIME REMAINING</span><span id="game-state-label" class="tiny-status">WAITING</span></div>
+            <div id="game-timer" class="game-timer">04:00:00</div>
+            <p id="visibility-message" class="muted-copy">Waiting for the host to start the game.</p>
+          </section>
+
+          <section class="panel players-panel">
+            <div class="section-title-row"><div><p class="eyebrow">THE LOBBY</p><h2>Players <span id="player-count" class="count-bubble">1</span></h2></div><span class="players-icon">◎</span></div>
+            <div id="players-list" class="players-list"></div>
+          </section>
+
+          <section id="host-controls" class="panel host-panel hidden">
+            <div class="section-title-row"><div><p class="eyebrow">GAME MASTER</p><h2>Host controls</h2></div><span class="host-tag">HOST</span></div>
+            <p class="muted-copy">Draw a safe play area before starting. The game randomly assigns seekers when you start.</p>
+            <button id="draw-boundary-button" class="button button-secondary button-full">⌖ DRAW PLAY AREA</button>
+            <p id="boundary-label" class="boundary-label">No boundary saved yet</p>
+            <button id="start-button" class="button button-primary button-full">START GAME <span>→</span></button>
+            <div id="running-controls" class="hidden control-stack">
+              <button id="pause-button" class="button button-secondary button-full">PAUSE GAME</button>
+              <button id="resume-button" class="button button-secondary button-full hidden">RESUME GAME</button>
+              <button id="end-button" class="button button-danger button-full">END GAME</button>
+            </div>
+          </section>
+
+          <section class="panel rules-panel">
+            <p class="eyebrow">RULES AT A GLANCE</p>
+            <div class="rule-row"><span class="rule-icon">◉</span><span>Hiders see hiders. Seekers see hiders.</span></div>
+            <div class="rule-row"><span class="rule-icon">◷</span><span>Seekers are revealed to hiders every 10 minutes for the selected reveal window.</span></div>
+            <div class="rule-row"><span class="rule-icon">◈</span><span>During the final hour, hiders cannot see other players' locations.</span></div>
+            <div class="rule-row"><span class="rule-icon">⌖</span><span>Leaving the boundary gives you 30 seconds to return.</span></div>
+          </section>
+          <button id="leave-button" class="leave-button">Leave this game</button>
+        </aside>
+
+        <section class="map-panel panel">
+          <div class="map-toolbar">
+            <div><span class="map-live-dot"></span><span id="map-caption">WAITING FOR GAME TO START</span></div>
+            <div class="map-legend"><span><i class="legend-dot hider-dot"></i>HIDERS</span><span><i class="legend-dot seeker-dot"></i>SEEKERS</span><span><i class="legend-dot you-dot"></i>YOU</span></div>
+          </div>
+          <div id="map" aria-label="Live game map"></div>
+          <div class="map-footer"><span id="gps-status">GPS: WAITING FOR PERMISSION</span><span>© OpenStreetMap contributors</span></div>
+        </section>
+      </div>
+      <div id="game-message" class="message game-message" role="status" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-symbol">!</div>
+      <h2 id="modal-title">Boundary warning</h2>
+      <p id="modal-text">You are outside the playing area.</p>
+      <div id="boundary-countdown" class="boundary-countdown">30</div>
+      <p class="muted-copy">Return to the marked area before the timer reaches zero.</p>
+      <button id="modal-close-button" class="button button-secondary button-full">GOT IT</button>
+    </section>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="config.js"></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
