@@ -118,6 +118,13 @@
             <p id="seeker-selection-status" class="seeker-selection-status">0 / 1 SEEKERS SELECTED</p>
             <button id="draw-boundary-button" class="button button-secondary button-full">⌖ DRAW PLAY AREA</button>
             <p id="boundary-label" class="boundary-label">No boundary saved yet</p>
+            <div id="shrink-controls" class="shrink-controls">
+              <label class="field-label" for="shrink-size">FINAL BORDER SIZE <strong id="shrink-size-label">40%</strong></label>
+              <input id="shrink-size" class="shrink-slider" type="range" min="20" max="80" step="5" value="40">
+              <p class="muted-copy">After you start it, the red border smoothly shrinks to this size over 20 minutes.</p>
+              <button id="shrink-start-button" class="button button-danger button-full" disabled>START 20-MINUTE SHRINK</button>
+              <p id="shrink-status" class="boundary-label">Shrink is not active.</p>
+            </div>
             <button id="start-button" class="button button-primary button-full">START GAME <span>→</span></button>
             <div id="running-controls" class="hidden control-stack">
               <button id="pause-button" class="button button-secondary button-full">PAUSE GAME</button>
@@ -132,6 +139,7 @@
             <div class="rule-row"><span class="rule-icon">◷</span><span>Seekers are revealed to hiders every 10 minutes for the selected reveal window.</span></div>
             <div class="rule-row"><span class="rule-icon">◈</span><span>During the final hour, hiders cannot see other players' locations.</span></div>
             <div class="rule-row"><span class="rule-icon">⌖</span><span>Leaving the boundary gives you 30 seconds to return.</span></div>
+            <div class="rule-row"><span class="rule-icon">⌄</span><span>The host can start a smooth 20-minute border shrink.</span></div>
           </section>
           <button id="leave-button" class="leave-button">Leave this game</button>
         </aside>
@@ -148,6 +156,12 @@
       <div id="game-message" class="message game-message" role="status" aria-live="polite"></div>
     </section>
   </main>
+
+  <div id="shrink-toast" class="shrink-toast hidden" role="status" aria-live="assertive">
+    <span class="shrink-toast-icon">!</span>
+    <div><strong>THE BORDER IS SHRINKING</strong><span id="shrink-toast-text">The play area will get smaller over 20 minutes.</span></div>
+    <button id="shrink-toast-close" type="button" aria-label="Dismiss notification">×</button>
+  </div>
 
   <div id="modal-backdrop" class="modal-backdrop hidden">
     <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
