@@ -609,7 +609,7 @@ declare v_game public.hs_games%rowtype;
 begin
   if auth.uid() is null then raise exception 'Sign in first.'; end if;
   if p_final_scale is null or p_final_scale < 0.20 or p_final_scale > 0.80 then
-    raise exception 'Choose a final border size between 20% and 80%.';
+    raise exception 'Choose a final border size between 20 percent and 80 percent.';
   end if;
   select * into v_game from public.hs_games where room_code = upper(btrim(p_room_code)) for update;
   if not found then raise exception 'Room not found.'; end if;
