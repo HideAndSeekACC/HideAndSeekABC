@@ -22,6 +22,12 @@ create table if not exists public.hs_games (
   updated_at timestamptz not null default now()
 );
 
+-- Timed, server-authoritative border shrink (20 minutes by default).
+alter table public.hs_games add column if not exists shrink_started_at timestamptz;
+alter table public.hs_games add column if not exists shrink_duration_seconds integer not null default 1200;
+alter table public.hs_games add column if not exists shrink_start_boundary jsonb;
+alter table public.hs_games add column if not exists shrink_final_scale double precision;
+
 create table if not exists public.hs_players (
   id uuid primary key default gen_random_uuid(),
   game_id uuid not null references public.hs_games(id) on delete cascade,
@@ -270,6 +276,7 @@ begin
   select * into v_game from public.hs_games where room_code = upper(btrim(p_room_code)) for update;
   if not found then raise exception 'Room not found.'; end if;
   if v_game.host_user_id <> v_uid then raise exception 'Only the host can draw the boundary.'; end if;
+  if v_game.shrink_started_at is not null then raise exception 'The boundary cannot be edited after shrinking has started.'; end if;
   if v_game.status not in ('lobby','paused') then raise exception 'Pause the game before changing its boundary.'; end if;
   if jsonb_typeof(p_polygon) <> 'array' or jsonb_array_length(p_polygon) < 4 or jsonb_array_length(p_polygon) > 100 then
     raise exception 'Draw a boundary with at least 3 corners.';
@@ -288,6 +295,46 @@ begin
   return jsonb_build_object('ok', true);
 end;
 $$;
+
+-- Scale a polygon inward around its centroid. The exact same calculation is used
+-- by the map and by server-side GPS checks, so the visible border is authoritative.
+create or replace function public.hs_scale_polygon(p_polygon jsonb, p_scale double precision)
+returns jsonb language sql immutable set search_path = public, pg_temp as $$
+  with points as (
+    select ordinality, (value ->> 0)::double precision as lat,
+           (value ->> 1)::double precision as lng
+    from jsonb_array_elements(p_polygon) with ordinality
+  ), center as (
+    select avg(lat) as lat, avg(lng) as lng from points
+  )
+  select coalesce(jsonb_agg(jsonb_build_array(
+    c.lat + (p.lat - c.lat) * p_scale,
+    c.lng + (p.lng - c.lng) * p_scale
+  ) order by p.ordinality), '[]'::jsonb)
+  from points p cross join center c;
+$$;
+
+create or replace function public.hs_effective_boundary(p_game_id uuid)
+returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
+declare
+  v_game public.hs_games%rowtype;
+  v_progress double precision := 0;
+  v_scale double precision := 1;
+  v_clock timestamptz;
+begin
+  select * into v_game from public.hs_games where id = p_game_id;
+  if not found or v_game.boundary is null then return null; end if;
+  if v_game.shrink_started_at is null or v_game.shrink_start_boundary is null or v_game.shrink_final_scale is null then
+    return v_game.boundary;
+  end if;
+  v_clock := case when v_game.status = 'paused' and v_game.paused_at is not null then v_game.paused_at else now() end;
+  v_progress := least(1, greatest(0,
+    extract(epoch from (v_clock - v_game.shrink_started_at)) / greatest(1, v_game.shrink_duration_seconds)));
+  v_scale := 1 - (1 - v_game.shrink_final_scale) * v_progress;
+  return public.hs_scale_polygon(v_game.shrink_start_boundary, v_scale);
+end;
+$$;
+
 
 -- Save only the caller's own GPS point. An inaccurate GPS fix cannot trigger an out-of-area warning.
 create or replace function public.hs_update_location(
@@ -322,7 +369,7 @@ begin
 
   v_gps_reliable := p_accuracy_m <= 60;
   if v_game.boundary is not null and v_gps_reliable then
-    v_outside := not public.hs_point_in_polygon(p_latitude, p_longitude, v_game.boundary);
+    v_outside := not public.hs_point_in_polygon(p_latitude, p_longitude, public.hs_effective_boundary(v_game.id));
   else
     v_outside := v_player.outside_since is not null;
   end if;
@@ -460,7 +507,13 @@ begin
       'duration_minutes', v_game.duration_minutes, 'seeker_count', v_game.seeker_count,
       'visibility_interval_minutes', v_game.visibility_interval_minutes,
       'visibility_window_seconds', v_game.visibility_window_seconds,
-      'boundary', v_game.boundary, 'started_at', v_game.started_at,
+      'boundary', public.hs_effective_boundary(v_game.id), 'started_at', v_game.started_at,
+      'shrink_started_at', v_game.shrink_started_at,
+      'shrink_duration_seconds', v_game.shrink_duration_seconds,
+      'shrink_start_boundary', v_game.shrink_start_boundary,
+      'shrink_final_scale', v_game.shrink_final_scale,
+      'shrink_progress', case when v_game.shrink_started_at is null then 0 else least(1, greatest(0, extract(epoch from ((case when v_game.status = 'paused' and v_game.paused_at is not null then v_game.paused_at else now() end) - v_game.shrink_started_at)) / greatest(1, v_game.shrink_duration_seconds))) end,
+      'paused_at', v_game.paused_at,
       'ends_at', v_game.ends_at, 'remaining_seconds', v_remaining,
       'final_hour', v_final_hour, 'seekers_visible_now', v_pulse,
       'seconds_until_visibility', v_next_pulse
@@ -497,7 +550,9 @@ declare v_game public.hs_games%rowtype; v_pause interval; begin
   if v_game.status <> 'paused' or v_game.paused_at is null then raise exception 'The game is not paused.'; end if;
   v_pause := now() - v_game.paused_at;
   update public.hs_games set status='running', ends_at=ends_at+v_pause,
-    started_at=started_at+v_pause, paused_at=null, updated_at=now() where id=v_game.id;
+    started_at=started_at+v_pause,
+    shrink_started_at=case when shrink_started_at is null then null else shrink_started_at+v_pause end,
+    paused_at=null, updated_at=now() where id=v_game.id;
   return jsonb_build_object('ok',true);
 end; $$;
 
@@ -548,12 +603,39 @@ begin
 end;
 $$;
 
+create or replace function public.hs_start_boundary_shrink(p_room_code text, p_final_scale double precision)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare v_game public.hs_games%rowtype;
+begin
+  if auth.uid() is null then raise exception 'Sign in first.'; end if;
+  if p_final_scale is null or p_final_scale < 0.20 or p_final_scale > 0.80 then
+    raise exception 'Choose a final border size between 20% and 80%.';
+  end if;
+  select * into v_game from public.hs_games where room_code = upper(btrim(p_room_code)) for update;
+  if not found then raise exception 'Room not found.'; end if;
+  if v_game.host_user_id <> auth.uid() then raise exception 'Only the host can start the border shrink.'; end if;
+  if v_game.status <> 'running' then raise exception 'The game must be running to shrink the border.'; end if;
+  if v_game.boundary is null then raise exception 'Draw a play-area boundary first.'; end if;
+  if v_game.shrink_started_at is not null then raise exception 'The border shrink has already started.'; end if;
+  update public.hs_games set
+    shrink_started_at = now(), shrink_duration_seconds = 1200,
+    shrink_start_boundary = v_game.boundary, shrink_final_scale = p_final_scale,
+    updated_at = now()
+  where id = v_game.id;
+  return jsonb_build_object('ok', true, 'started_at', now(), 'duration_seconds', 1200, 'final_scale', p_final_scale);
+end;
+$$;
+
+revoke all on function public.hs_scale_polygon(jsonb,double precision) from public, anon, authenticated;
+revoke all on function public.hs_effective_boundary(uuid) from public, anon, authenticated;
+
 -- Grant only the intended callable API to authenticated (including anonymous-authenticated) players.
 revoke all on function public.hs_create_game(text,integer,integer,integer,integer) from public, anon;
 revoke all on function public.hs_join_game(text,text) from public, anon;
 revoke all on function public.hs_set_seekers(text,uuid[]) from public, anon;
 revoke all on function public.hs_start_game(text) from public, anon;
 revoke all on function public.hs_save_boundary(text,jsonb) from public, anon;
+revoke all on function public.hs_start_boundary_shrink(text,double precision) from public, anon;
 revoke all on function public.hs_update_location(text,double precision,double precision,double precision) from public, anon;
 revoke all on function public.hs_get_game_state(text) from public, anon;
 revoke all on function public.hs_pause_game(text) from public, anon;
@@ -567,6 +649,7 @@ grant execute on function public.hs_join_game(text,text) to authenticated;
 grant execute on function public.hs_set_seekers(text,uuid[]) to authenticated;
 grant execute on function public.hs_start_game(text) to authenticated;
 grant execute on function public.hs_save_boundary(text,jsonb) to authenticated;
+grant execute on function public.hs_start_boundary_shrink(text,double precision) to authenticated;
 grant execute on function public.hs_update_location(text,double precision,double precision,double precision) to authenticated;
 grant execute on function public.hs_get_game_state(text) to authenticated;
 grant execute on function public.hs_pause_game(text) to authenticated;
