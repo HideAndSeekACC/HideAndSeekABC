@@ -28,6 +28,7 @@ create table if not exists public.hs_players (
   user_id uuid not null,
   display_name text not null check (char_length(display_name) between 2 and 20),
   role text not null default 'hider' check (role in ('hider','seeker')),
+  selected_seeker boolean not null default false,
   is_host boolean not null default false,
   joined_at timestamptz not null default now(),
   latitude double precision,
@@ -37,6 +38,9 @@ create table if not exists public.hs_players (
   outside_since timestamptz,
   unique (game_id, user_id)
 );
+
+-- Safe migration for projects that already created hs_players before seeker selection.
+alter table public.hs_players add column if not exists selected_seeker boolean not null default false;
 
 create index if not exists hs_players_game_idx on public.hs_players(game_id);
 create index if not exists hs_players_user_idx on public.hs_players(user_id);
@@ -163,7 +167,58 @@ begin
 end;
 $$;
 
--- Host starts the game. Seeker roles are assigned randomly on the server.
+-- Only the host can choose the exact players who will be seekers in the lobby.
+create or replace function public.hs_set_seekers(
+  p_room_code text,
+  p_seeker_user_ids uuid[]
+) returns jsonb
+language plpgsql security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_game public.hs_games%rowtype;
+  v_selected_count integer;
+  v_valid_count integer;
+  v_player_count integer;
+begin
+  if v_uid is null then raise exception 'Sign in first.'; end if;
+  select * into v_game from public.hs_games
+    where room_code = upper(btrim(p_room_code)) for update;
+  if not found then raise exception 'Room not found.'; end if;
+  if v_game.host_user_id <> v_uid then raise exception 'Only the host can choose seekers.'; end if;
+  if v_game.status <> 'lobby' then raise exception 'Seekers can only be chosen in the lobby.'; end if;
+  if p_seeker_user_ids is null then raise exception 'Choose the required number of seekers.'; end if;
+
+  v_selected_count := cardinality(p_seeker_user_ids);
+  if array_position(p_seeker_user_ids, null::uuid) is not null then
+    raise exception 'Invalid seeker selection.';
+  end if;
+  if (select count(distinct chosen.user_id) from unnest(p_seeker_user_ids) as chosen(user_id)) <> v_selected_count then
+    raise exception 'A player cannot be selected more than once.';
+  end if;
+  if v_selected_count <> v_game.seeker_count then
+    raise exception 'Select exactly % seeker(s).', v_game.seeker_count;
+  end if;
+
+  select count(*) into v_player_count from public.hs_players where game_id = v_game.id;
+  if v_selected_count >= v_player_count then
+    raise exception 'You need at least one hider.';
+  end if;
+  select count(*) into v_valid_count from public.hs_players
+    where game_id = v_game.id and user_id = any(p_seeker_user_ids);
+  if v_valid_count <> v_selected_count then
+    raise exception 'One or more selected players are no longer in this room.';
+  end if;
+
+  update public.hs_players
+    set selected_seeker = (user_id = any(p_seeker_user_ids))
+    where game_id = v_game.id;
+  return jsonb_build_object('ok', true, 'selected_count', v_selected_count);
+end;
+$$;
+
+-- Host starts the game using the exact seeker selection saved above.
 create or replace function public.hs_start_game(p_room_code text)
 returns jsonb
 language plpgsql security definer
@@ -182,15 +237,15 @@ begin
   if v_count < 2 then raise exception 'At least 2 players are needed.'; end if;
   if v_game.seeker_count >= v_count then raise exception 'You need at least one hider. Lower the seeker count.'; end if;
 
-  with shuffled as (
-    select user_id, row_number() over(order by random()) as rn
-    from public.hs_players where game_id = v_game.id
-  )
-  update public.hs_players p
-    set role = case when s.rn <= v_game.seeker_count then 'seeker' else 'hider' end,
+  if (select count(*) from public.hs_players
+      where game_id = v_game.id and selected_seeker) <> v_game.seeker_count then
+    raise exception 'The host must select exactly % seeker(s) before starting.', v_game.seeker_count;
+  end if;
+
+  update public.hs_players
+    set role = case when selected_seeker then 'seeker' else 'hider' end,
         latitude = null, longitude = null, accuracy_m = null, last_seen_at = null, outside_since = null
-  from shuffled s
-  where p.game_id = v_game.id and p.user_id = s.user_id;
+    where game_id = v_game.id;
 
   update public.hs_games
     set status = 'running', started_at = now(), ends_at = now() + make_interval(mins => duration_minutes),
@@ -381,6 +436,7 @@ begin
         else 'unknown'
       end,
       'is_host', p.is_host,
+      'selected_for_seeker', case when v_game.status = 'lobby' then p.selected_seeker else false end,
       'online', p.last_seen_at > now() - interval '90 seconds'
     ) order by p.joined_at), '[]'::jsonb)
     into v_roster
@@ -495,6 +551,7 @@ $$;
 -- Grant only the intended callable API to authenticated (including anonymous-authenticated) players.
 revoke all on function public.hs_create_game(text,integer,integer,integer,integer) from public, anon;
 revoke all on function public.hs_join_game(text,text) from public, anon;
+revoke all on function public.hs_set_seekers(text,uuid[]) from public, anon;
 revoke all on function public.hs_start_game(text) from public, anon;
 revoke all on function public.hs_save_boundary(text,jsonb) from public, anon;
 revoke all on function public.hs_update_location(text,double precision,double precision,double precision) from public, anon;
@@ -507,6 +564,7 @@ revoke all on function public.hs_leave_game(text) from public, anon;
 
 grant execute on function public.hs_create_game(text,integer,integer,integer,integer) to authenticated;
 grant execute on function public.hs_join_game(text,text) to authenticated;
+grant execute on function public.hs_set_seekers(text,uuid[]) to authenticated;
 grant execute on function public.hs_start_game(text) to authenticated;
 grant execute on function public.hs_save_boundary(text,jsonb) to authenticated;
 grant execute on function public.hs_update_location(text,double precision,double precision,double precision) to authenticated;
